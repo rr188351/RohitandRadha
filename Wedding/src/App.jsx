@@ -15,6 +15,7 @@ import ViewportFrame from './components/ViewportFrame.jsx';
 import WeddingHero from './components/WeddingHero.jsx';
 import WeddingTimeline from './components/WeddingTimeline.jsx';
 import { AUTO_OPEN_DELAY } from './lib/autoScroll.js';
+import { prefetchAcceptedGuests } from './config/guestsApi.js';
 
 /**
  * Root application shell and phase orchestrator.
@@ -38,6 +39,15 @@ function App() {
     if (hasOpenedRef.current) return;
     hasOpenedRef.current = true;
     setIsOpen(true);
+  }, []);
+
+  // The guest wall's names are read here, while the guest is still on the
+  // invitation card — not when the wall finally mounts below the fold. The
+  // backend sleeps between visits and is slow to wake, so starting the read at
+  // page load is what makes the wall full by the time it is scrolled into view.
+  // The read is handed over once, so mounting the wall does not ask again.
+  useEffect(() => {
+    prefetchAcceptedGuests();
   }, []);
 
   // The invitation invites the guest in by itself after a few quiet seconds.

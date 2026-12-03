@@ -7,7 +7,7 @@ import { useI18n } from '../i18n/index.jsx';
 import {
   GUEST_REFRESH_MS,
   RSVP_ACCEPTED_EVENT,
-  fetchAcceptedGuests,
+  readAcceptedGuests,
 } from '../config/guestsApi.js';
 import { Divider } from './Ornaments.jsx';
 import CardOrnament from './CardOrnament.jsx';
@@ -23,6 +23,24 @@ const LOADING_CAPSULES = [0, 1, 2, 3];
  * unfolds the rest rather than the section growing past the whole screen.
  */
 const COLLAPSE_ROWS = 4;
+
+/**
+ * The patient re-reads, in milliseconds.
+ *
+ * The wall reads its names as soon as the page loads, so a guest who arrives a
+ * while later finds the wall already full. When that first read does not land —
+ * a sleeping backend that will not answer inside the request's own budget, a
+ * phone that dropped its network on the way into the venue — nothing on screen
+ * should be left saying "gathering" with no end. These are the gaps before the
+ * three quiet retries: quick enough that a name appears while the guest is still
+ * looking at the panel, far enough apart that a place with no signal is not
+ * hammered. After them the panel offers its retry button, and the slow refresh
+ * keeps trying for as long as the invitation is open.
+ */
+const RETRY_GAPS_MS = [2500, 8000, 20000];
+
+/** How close the section has to be before its names are read. */
+const APPROACH_MARGIN = '1200px 0px';
 
 /**
  * Phase 19 — our beloved guests.
@@ -61,6 +79,16 @@ export default function GuestWall() {
   const revealedRef = useRef(false);
   const waveRef = useRef(null);
 
+  // One read at a time: the approach, the timer, a returning tab and a fresh
+  // reply can all ask at once, and only one of them may reach the network.
+  const inFlightRef = useRef(false);
+  // The status the approaches read: state is only for rendering.
+  const statusRef = useRef('loading');
+  // Which patient retry comes next, and the timer it is waiting on.
+  const retryStepRef = useRef(0);
+  const retryTimerRef = useRef(0);
+  const loadRef = useRef(null);
+
   // The fold: the clipping wrapper, the wall it clips, the row geometry measured
   // from them, and a ticket marking that the first measurement has run.
   const clipRef = useRef(null);
@@ -79,10 +107,15 @@ export default function GuestWall() {
   const [expanded, setExpanded] = useState(false);
 
   const load = useCallback(async () => {
+    // Nothing stacks: the section's approach, the refresh timer, the tab coming
+    // back and a just-stored reply all ask, and one read answers for all of them.
+    if (inFlightRef.current) return;
+
+    inFlightRef.current = true;
     const ticket = (requestRef.current += 1);
 
     try {
-      const names = await fetchAcceptedGuests();
+      const names = await readAcceptedGuests();
       if (ticket !== requestRef.current) return; // a newer read has the answer
 
       const previous = guestsRef.current;
@@ -97,18 +130,79 @@ export default function GuestWall() {
         setGuests(names);
       }
 
+      // The read landed: no retry is owed, whoever asks next goes to the network.
+      retryStepRef.current = 0;
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = 0;
       setStatus('ready');
     } catch {
       if (ticket !== requestRef.current) return;
       // A failed refresh must never take names off the wall - only a wall that
       // has never loaded shows the retry state.
       setStatus((current) => (guestsRef.current.length ? current : 'error'));
+
+      // A wall that has never been filled does not wait for the guest to press
+      // retry, nor for the next slow refresh: it tries again quietly, while the
+      // panel keeps its place on the page.
+      if (!guestsRef.current.length) {
+        const gap = RETRY_GAPS_MS[retryStepRef.current];
+        if (gap !== undefined) {
+          retryStepRef.current += 1;
+          window.clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = window.setTimeout(() => {
+            retryTimerRef.current = 0;
+            loadRef.current?.();
+          }, gap);
+        }
+      }
+    } finally {
+      inFlightRef.current = false;
     }
   }, []);
 
+  // Lets the retry timer call the routine without the callback having to
+  // reference itself.
+  useEffect(() => {
+    loadRef.current = load;
+  }, [load]);
+
   const retry = useCallback(() => {
+    // A guest pressing retry is asking now: the patient gaps start over, and
+    // whatever the panel was showing is replaced by the gathering state.
+    retryStepRef.current = 0;
+    window.clearTimeout(retryTimerRef.current);
+    retryTimerRef.current = 0;
     setStatus('loading');
     load();
+  }, [load]);
+
+  // The status the interceptors read, kept in step with the rendered one.
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
+
+  // --- The approach: read the names before the wall can be seen ------------
+  //
+  // The names used to arrive only once the section was already on screen, so a
+  // guest scrolling quickly met a panel that was still gathering blessings.
+  // Watching for the section's approach starts the read a screen and a half
+  // early, and gives a wall whose first read never landed another chance the
+  // moment it comes near - without ever asking twice at once.
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root || typeof IntersectionObserver === 'undefined') return undefined;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const approaching = entries.some((entry) => entry.isIntersecting);
+        if (!approaching || statusRef.current === 'ready') return;
+        load();
+      },
+      { rootMargin: APPROACH_MARGIN },
+    );
+
+    observer.observe(root);
+    return () => observer.disconnect();
   }, [load]);
 
   // --- The fold: four rows standing, the rest behind one tap -----------------
@@ -275,23 +369,32 @@ export default function GuestWall() {
     waveRef.current?.kill();
     waveRef.current = gsap.fromTo(
       fresh,
-      { opacity: 0, y: 14, scale: 0.97 },
+      { opacity: 0, y: 12, scale: 0.98 },
       {
         opacity: 1,
         y: 0,
         scale: 1,
-        duration: 0.7,
-        stagger: 0.06,
+        duration: 0.5,
+        // Names that arrive while the guest is already reading the wall are a
+        // quiet top-up, not an entrance: the whole wave is over in about half a
+        // second however many names came in.
+        stagger: Math.min(0.05, 0.45 / fresh.length),
         ease: 'power2.out',
-        clearProps: 'transform',
+        onComplete: () => gsap.set(fresh, { clearProps: 'opacity,transform' }),
       },
     );
 
     return undefined;
   }, [freshNames]);
 
-  // A pending wave is stopped if the section ever goes away.
-  useEffect(() => () => waveRef.current?.kill(), []);
+  // A pending fold, retry or wave is stopped if the section ever goes away.
+  useEffect(
+    () => () => {
+      window.clearTimeout(retryTimerRef.current);
+      waveRef.current?.kill();
+    },
+    [],
+  );
 
   // --- The reveal ----------------------------------------------------------
   useEffect(() => {
@@ -361,9 +464,14 @@ export default function GuestWall() {
               y: 0,
               scale: 1,
               duration: 1,
-              stagger: 0.07,
+              // The wave reads as one gesture: a celebration of two hundred names
+              // gathers in a couple of seconds rather than dripping in.
+              stagger: Math.min(0.07, 1.6 / plaques.length),
               ease: 'power2.out',
-              clearProps: 'transform',
+              // Nothing is left inline once the wave is over, so a plaque can
+              // never sit at a half-faded opacity if a later beat interrupts it.
+              onComplete: () =>
+                gsap.set(plaques, { clearProps: 'opacity,transform' }),
             },
           );
         }, 1.05)

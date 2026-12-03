@@ -34,6 +34,44 @@ export const GUESTS_TIMEOUT_MS = 15000;
 export const RSVP_ACCEPTED_EVENT = 'wedding:rsvp-accepted';
 
 /**
+ * The read that starts before the wall is on screen.
+ *
+ * `GuestWall` mounts with the invitation, but the invitation card holds the
+ * guest for a few seconds first — and the backend sleeps when nobody has asked
+ * it anything for a while, so its first answer can take a while to wake up.
+ * Reading the names as soon as the page loads means the answer is already
+ * waiting (or at least already on its way) when the guest scrolls down to the
+ * wall, instead of the panel still saying it is gathering blessings.
+ *
+ * The promise is handed out ONCE: the first `readAcceptedGuests()` consumes it,
+ * so a refresh or a retry always asks the network again rather than replaying
+ * an old answer.
+ */
+let preloaded = null;
+
+/** Starts the read early. Safe to call more than once. */
+export function prefetchAcceptedGuests() {
+  if (preloaded) return;
+
+  preloaded = fetchAcceptedGuests();
+  // The wall reports a failed read in its own words; nothing here may surface
+  // as an unhandled rejection.
+  preloaded.catch(() => {});
+}
+
+/**
+ * The names for the wall: the read already in flight, or a fresh one.
+ *
+ * @returns {Promise<string[]>} names, oldest reply first
+ */
+export function readAcceptedGuests() {
+  const pending = preloaded;
+  preloaded = null;
+
+  return pending ?? fetchAcceptedGuests();
+}
+
+/**
  * Reads the display names of the guests who accepted.
  *
  * @returns {Promise<string[]>} names, oldest reply first

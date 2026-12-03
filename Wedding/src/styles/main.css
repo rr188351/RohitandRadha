@@ -3378,7 +3378,7 @@ button {
   font-style: italic;
   font-size: clamp(0.9rem, 2.8vw, 1.02rem);
   letter-spacing: 0.02em;
-  color: var(--taupe);
+  color: #e0ac80 ;
 }
 
 @media (max-width: 640px) {
@@ -6026,7 +6026,7 @@ html:lang(bho) {
 }
 
 .closing__panel > .card-orn--spray {
-  --orn-strength: 0.62;
+  --orn-strength: 0.42;
   background-size: min(58%, 12rem) auto;
   background-position: center bottom 1.1rem;
 }
